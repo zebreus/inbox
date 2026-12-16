@@ -16,46 +16,40 @@
       forAllSystems =
         f:
         nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (
-          system: f nixpkgs.legacyPackages.${system}
+          system:
+          f (
+            import nixpkgs {
+              inherit system;
+              overlays = [ self.overlays.default ];
+            }
+          )
         );
     in
     {
-      packages = forAllSystems (pkgs: rec {
-        inbox = pkgs.callPackage ./nix/package.nix { craneLib = crane.mkLib pkgs; };
-        default = inbox;
-        # A directory of Hermes skills, for skills.external_dirs.
-        hermes-skill = pkgs.runCommandLocal "inbox-hermes-skill" { } ''
-          mkdir $out
-          cp -r ${./skill} $out/inbox
-        '';
+      overlays.default = final: prev: {
+        inbox = final.callPackage ./nix/package.nix { craneLib = crane.mkLib final; };
+        inbox-hermes-skill = final.callPackage ./nix/hermes-skill.nix { };
+      };
+
+      packages = forAllSystems (pkgs: {
+        inherit (pkgs) inbox inbox-hermes-skill;
+        default = pkgs.inbox;
       });
 
-      nixosModules = {
-        inbox =
-          { lib, pkgs, ... }:
-          {
-            imports = [ ./nix/module.nix ];
-            services.inbox.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.inbox;
-          };
-        default = self.nixosModules.inbox;
-      };
+      # Its package is pkgs.inbox, from the overlay.
+      nixosModules.default = ./nix/module.nix;
 
       checks = forAllSystems (
         pkgs:
-        let
-          inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) inbox;
-        in
-        inbox.tests
+        pkgs.inbox.tests
         // {
-          inherit inbox;
-          nixos = pkgs.testers.runNixOSTest (import ./nix/test.nix self.nixosModules.inbox);
+          inherit (pkgs) inbox;
+          nixos = pkgs.testers.runNixOSTest (import ./nix/test.nix self.nixosModules.default);
         }
       );
 
       devShells = forAllSystems (pkgs: {
-        default = (crane.mkLib pkgs).devShell {
-          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.inbox ];
-        };
+        default = (crane.mkLib pkgs).devShell { inputsFrom = [ pkgs.inbox ]; };
       });
 
       formatter = forAllSystems (pkgs: pkgs.nixfmt-tree);

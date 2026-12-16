@@ -1,4 +1,9 @@
-{ config, lib, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   cfg = config.services.inbox;
   inherit (lib) mkOption types;
@@ -7,10 +12,7 @@ in
   options.services.inbox = {
     enable = lib.mkEnableOption "the inbox, which archives the chats that Matrix bridges deliver to a user and serves them read-only";
 
-    package = mkOption {
-      type = types.package;
-      description = "The inbox package.";
-    };
+    package = lib.mkPackageOption pkgs "inbox" { };
 
     homeserver = mkOption {
       type = types.str;

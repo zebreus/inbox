@@ -41,7 +41,7 @@ The inbox identifies a bridge's users by their Matrix IDs. Each ID must start wi
 
 ## NixOS
 
-The flake has a NixOS module:
+The flake has an overlay with the packages `inbox` and `inbox-hermes-skill`, and a NixOS module, which uses `pkgs.inbox`:
 
 ```nix
 {
@@ -55,6 +55,7 @@ The flake has a NixOS module:
       modules = [
         inbox.nixosModules.default
         {
+          nixpkgs.overlays = [ inbox.overlays.default ];
           services.inbox = {
             enable = true;
             homeserver = "https://matrix.example.org";
@@ -123,7 +124,7 @@ At `/`, after a login with the page's password, the page shows the accounts that
 
 ## Hermes skill
 
-The skill `inbox` in [skill](skill) lets [Hermes](https://github.com/NousResearch/hermes-agent) read the chats through the API. The package `hermes-skill` is a directory with this skill. Add the package to `skills.external_dirs` in Hermes' configuration, or copy the skill to `$HERMES_HOME/skills`. Then give Hermes the environment variables `INBOX_URL` (the inbox's URL, without `/api`) and `INBOX_TOKEN`. The skill shows times in the system's time zone.
+The skill `inbox` in [skill](skill) lets [Hermes](https://github.com/NousResearch/hermes-agent) read the chats through the API. The package `inbox-hermes-skill` is a directory with this skill. Add the package to `skills.external_dirs` in Hermes' configuration, or copy the skill to `$HERMES_HOME/skills`. Then give Hermes the environment variables `INBOX_URL` (the inbox's URL, without `/api`) and `INBOX_TOKEN`. The skill shows times in the system's time zone.
 
 ## Development
 
