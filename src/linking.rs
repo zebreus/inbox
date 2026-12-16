@@ -1,21 +1,23 @@
-//! The page that links Signal and WhatsApp to @inbox, through the bridges'
-//! provisioning API, as @inbox.
+//! The page that links accounts to the inbox through the bridges'
+//! provisioning APIs, as the inbox's Matrix user, and unlinks them.
 
 use std::fmt::Write;
 
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
 use axum::{
+    Router,
     extract::{Path, State},
     http::StatusCode,
     response::{Html, Redirect},
+    routing::{get, post},
 };
 use qrcode::{QrCode, render::svg};
 use reqwest::Method;
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::{App, BRIDGES, Error, Shared};
+use crate::{App, Error, Shared};
 
-/// A bridge that is being linked.
+/// A bridge that is linking an account.
 pub enum Linking {
     /// What the phone scans, once the bridge has it.
     Qr(Option<String>),
@@ -55,17 +57,35 @@ struct Display {
     data: Option<String>,
 }
 
+pub fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/", get(page))
+        .route("/link/{bridge}", post(link))
+        .route("/unlink/{bridge}/{login}", post(unlink))
+}
+
+/// Only the bridges that the inbox knows.
+fn known(app: &App, bridge: &str) -> Result<(), Error> {
+    match app.bridges.contains_key(bridge) {
+        true => Ok(()),
+        false => Err(Error(StatusCode::NOT_FOUND, format!("no bridge {bridge}"))),
+    }
+}
+
 impl App {
-    /// Calls the bridge's provisioning API, which the host's nginx serves
-    /// below the homeserver's.
+    /// Calls a bridge's provisioning API (v3) at a path below it.
     async fn provision<T: DeserializeOwned>(
         &self,
         bridge: &str,
         method: Method,
-        path: &str,
+        path: &[&str],
     ) -> anyhow::Result<T> {
-        let mut url = self.client.homeserver();
-        url.set_path(&format!("/_matrix/provision/{bridge}/v3/{path}"));
+        let mut url = self.bridges[bridge].clone();
+        url.path_segments_mut()
+            .map_err(|()| anyhow!("{} can't be a base URL", self.bridges[bridge]))?
+            .pop_if_empty()
+            .push("v3")
+            .extend(path);
         let response = self
             .http
             .request(method, url)
@@ -83,18 +103,19 @@ impl App {
         Ok(response.json().await?)
     }
 
-    /// Shows each QR code as the bridge makes it, until my phone scanned one.
-    async fn link(&self, bridge: &'static str) -> anyhow::Result<()> {
+    /// Shows each QR code as the bridge makes it, until the phone scanned one.
+    async fn link(&self, bridge: &str) -> anyhow::Result<()> {
         let mut step: Step = self
-            .provision(bridge, Method::POST, "login/start/qr")
+            .provision(bridge, Method::POST, &["login", "start", "qr"])
             .await?;
         while step.kind == "display_and_wait" {
             let qr = step.display_and_wait.and_then(|display| display.data);
-            self.linking.lock().unwrap().insert(bridge, Linking::Qr(qr));
-            let path = format!(
-                "login/step/{}/{}/display_and_wait",
-                step.login_id, step.step_id
-            );
+            self.linking
+                .lock()
+                .unwrap()
+                .insert(bridge.to_owned(), Linking::Qr(qr));
+            let (login, step_id) = (step.login_id.as_str(), step.step_id.as_str());
+            let path = ["login", "step", login, step_id, "display_and_wait"];
             step = self.provision(bridge, Method::POST, &path).await?;
         }
         ensure!(
@@ -106,42 +127,33 @@ impl App {
     }
 }
 
-fn bridge(name: &str) -> Result<&'static str, Error> {
-    BRIDGES
-        .into_iter()
-        .find(|bridge| *bridge == name)
-        .ok_or(Error(StatusCode::NOT_FOUND, format!("no bridge {name}")))
-}
-
-pub async fn link(State(app): State<Shared>, Path(name): Path<String>) -> Result<Redirect, Error> {
-    let bridge = bridge(&name)?;
+async fn link(State(app): State<Shared>, Path(bridge): Path<String>) -> Result<Redirect, Error> {
+    known(&app, &bridge)?;
     {
         let mut linking = app.linking.lock().unwrap();
-        if matches!(linking.get(bridge), Some(Linking::Qr(_))) {
+        if matches!(linking.get(&bridge), Some(Linking::Qr(_))) {
             return Ok(Redirect::to("/"));
         }
-        linking.insert(bridge, Linking::Qr(None));
+        linking.insert(bridge.clone(), Linking::Qr(None));
     }
     tokio::spawn(async move {
-        match app.link(bridge).await {
-            Ok(()) => app.linking.lock().unwrap().remove(bridge),
-            Err(error) => app
-                .linking
-                .lock()
-                .unwrap()
-                .insert(bridge, Linking::Failed(format!("{error:#}"))),
+        let result = app.link(&bridge).await;
+        let mut linking = app.linking.lock().unwrap();
+        match result {
+            Ok(()) => linking.remove(&bridge),
+            Err(error) => linking.insert(bridge, Linking::Failed(format!("{error:#}"))),
         };
     });
     Ok(Redirect::to("/"))
 }
 
-pub async fn unlink(
+async fn unlink(
     State(app): State<Shared>,
-    Path((name, login)): Path<(String, String)>,
+    Path((bridge, login)): Path<(String, String)>,
 ) -> Result<Redirect, Error> {
-    let bridge = bridge(&name)?;
+    known(&app, &bridge)?;
     let _: serde::de::IgnoredAny = app
-        .provision(bridge, Method::POST, &format!("logout/{login}"))
+        .provision(&bridge, Method::POST, &["logout", login.as_str()])
         .await?;
     Ok(Redirect::to("/"))
 }
@@ -153,18 +165,22 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Each bridge's logins, or its QR code while it is being linked.
-pub async fn page(State(app): State<Shared>) -> Result<Html<String>, Error> {
+/// Each bridge's logins, or its QR code while it is linking.
+async fn page(State(app): State<Shared>) -> Result<Html<String>, Error> {
     let mut body = String::new();
     let mut waiting = false;
-    for bridge in BRIDGES {
-        write!(body, "<h2>{bridge}</h2>")?;
-        match app.provision::<Whoami>(bridge, Method::GET, "whoami").await {
+    for bridge in app.bridges.keys() {
+        let name = escape(bridge);
+        write!(body, "<h2>{name}</h2>")?;
+        match app
+            .provision::<Whoami>(bridge, Method::GET, &["whoami"])
+            .await
+        {
             Ok(whoami) => {
                 for login in whoami.logins {
                     write!(
                         body,
-                        r#"<form method="post" action="/unlink/{bridge}/{}"><p>{} is {} {} <button>Unlink</button></p></form>"#,
+                        r#"<form method="post" action="/unlink/{name}/{}"><p>{} is {} {} <button>Unlink</button></p></form>"#,
                         escape(&login.id),
                         escape(&login.name),
                         escape(&login.state.state_event),
@@ -193,7 +209,7 @@ pub async fn page(State(app): State<Shared>) -> Result<Html<String>, Error> {
                 }
                 write!(
                     body,
-                    r#"<form method="post" action="/link/{bridge}"><button>Link</button></form>"#
+                    r#"<form method="post" action="/link/{name}"><button>Link</button></form>"#
                 )?;
             }
         }
@@ -207,9 +223,7 @@ pub async fn page(State(app): State<Shared>) -> Result<Html<String>, Error> {
     let user = app
         .client
         .user_id()
-        .map(|user| user.to_string())
+        .map(|user| escape(user.as_str()))
         .unwrap_or_default();
-    Ok(Html(format!(
-        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">{refresh}<title>inbox</title></head><body><h1>{user}</h1>{body}</body></html>"#
-    )))
+    Ok(crate::page(refresh, &format!("<h1>{user}</h1>{body}")))
 }

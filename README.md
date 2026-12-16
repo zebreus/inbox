@@ -1,0 +1,139 @@
+# inbox
+
+The inbox archives every chat that Matrix bridges deliver to one Matrix user, and serves the chats read-only over an HTTP API. It is made for an assistant like [Hermes](https://github.com/NousResearch/hermes-agent), which can then read your Signal or WhatsApp chats without being able to send. A small web page links your accounts through the bridges.
+
+The bridges are [mautrix](https://docs.mau.fi/bridges/) bridges (bridgev2), like mautrix-whatsapp and mautrix-signal. They put each chat in a Matrix room with the inbox's user. The inbox joins these rooms, stores their events in SQLite, and decrypts them with [matrix-sdk](https://github.com/matrix-org/matrix-rust-sdk).
+
+## No message is lost
+
+The archive only adds events. It never deletes or changes a stored event, except that a decrypted event replaces its encrypted version.
+
+- **Edits**: the API shows the first version of a message and all later versions.
+- **Deleted and disappearing messages**: the bridges redact them in Matrix. The archive keeps the message and marks it `deleted` or `disappeared`. If a message was already redacted when the inbox first saw it, the inbox gets the content from the homeserver through [MSC2815](https://github.com/matrix-org/matrix-spec-proposals/pull/2815).
+- **Reactions and poll votes**: the API shows them with their message. When someone takes a reaction or vote back, the API stops showing it.
+- **Deleted chats**: when a bridge deletes a chat, it removes the inbox from the room. The archive keeps the chat and adds " (deleted)" to its name.
+- **Encrypted events**: the inbox decrypts events when their keys arrive, also if the keys arrive later than the events.
+- **Downtime**: when the inbox starts, it gets everything that the chats received while it was stopped.
+
+The inbox can only keep what the bridges send to Matrix. For example, mautrix-whatsapp sends only the start of a live location, and the history that the bridges backfill can be incomplete.
+
+## Homeserver
+
+To get the content of messages that were redacted before the inbox saw them, the inbox needs [Synapse](https://github.com/element-hq/synapse) with this configuration:
+
+```yaml
+experimental_features:
+  # Lets admins read redacted events.
+  msc2815_enabled: true
+# How long Synapse keeps the content of redacted events. The default is 7 days.
+# null keeps it forever. The NixOS module drops null values: use a long
+# period like 1000y there.
+redaction_retention_period: null
+```
+
+The inbox's user must also be a server admin, because MSC2815 shows redacted content only to admins. Without this, the inbox works with any homeserver, but it cannot get the content of messages that were redacted before it saw them.
+
+## Bridges
+
+Give the inbox's user the `user` permission on each bridge. The inbox uses the bridges' provisioning APIs, with its Matrix access token, to link and unlink accounts. The provisioning API is at `/_matrix/provision` on the bridge's appservice address. A reverse proxy can make it available at another URL.
+
+The inbox identifies a bridge's users by their Matrix IDs. Each ID must start with the bridge's name, for example `@whatsapp_4915…` or `@whatsappbot` for the bridge `whatsapp`, and must be on the inbox's homeserver. These are the mautrix defaults. The inbox joins only the rooms that these users invite it to.
+
+## NixOS
+
+The flake has a NixOS module:
+
+```nix
+{
+  inputs.inbox = {
+    url = "github:zebreus/inbox";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
+  outputs = { nixpkgs, inbox, ... }: {
+    nixosConfigurations.example = nixpkgs.lib.nixosSystem {
+      modules = [
+        inbox.nixosModules.default
+        {
+          services.inbox = {
+            enable = true;
+            homeserver = "https://matrix.example.org";
+            userId = "@inbox:example.org";
+            bridges = {
+              signal = "https://matrix.example.org/_matrix/provision/signal";
+              whatsapp = "https://matrix.example.org/_matrix/provision/whatsapp";
+            };
+            passwordFile = "/run/secrets/inbox-password";
+            pagePasswordHashFile = "/run/secrets/inbox-page-password-hash";
+            # INBOX_TOKEN=…
+            environmentFile = "/run/secrets/inbox-environment";
+          };
+        }
+      ];
+    };
+  };
+}
+```
+
+The service runs as the user `inbox` and keeps its state in `/var/lib/inbox`. It listens on `[::1]:8080`. Put a reverse proxy with TLS in front of it: the linking page's session cookie needs HTTPS.
+
+## Configuration
+
+Without the module, set these environment variables:
+
+| Variable | Value |
+| --- | --- |
+| `INBOX_HOMESERVER` | The URL of the homeserver's client API. |
+| `INBOX_USER` | The inbox's Matrix user ID. |
+| `INBOX_LISTEN` | The address and port to listen on, like `[::1]:8080`. |
+| `INBOX_BRIDGES` | The bridges, separated by spaces, as `name=URL` with the URL of the provisioning API, without `/v3`. |
+| `INBOX_TOKEN` | The API's bearer token. |
+| `STATE_DIRECTORY` | The directory for the Matrix session, the encryption keys and the archive. |
+| `CREDENTIALS_DIRECTORY` | The directory with the files `password` (the Matrix user's password) and `page-password-hash` (a bcrypt hash of the linking page's password). |
+
+systemd sets the last two for a service with `StateDirectory=` and `LoadCredential=`. The inbox uses the password only for its first login. After that, it uses the session in the state directory.
+
+## API
+
+Each request needs the header `Authorization: Bearer $INBOX_TOKEN`.
+
+| Request | Response |
+| --- | --- |
+| `GET /api/chats` | The chats, the chat with the latest message first: `id`, `name`, `network` (the bridge) and `last` (the time of the last message). |
+| `GET /api/chats/{id}/messages?limit=50&from=…` | The last messages of a chat, the oldest first. |
+| `GET /api/search?q=…&limit=20&from=…` | The messages in all chats that contain all of the words in their text or file name, in any version, the latest first. |
+| `GET /api/files/{id}` | The file of a message, as of its latest edit, decrypted. |
+
+Messages and search return `{"messages": […], "from": …}`. To get the next page, send `from` again. When `from` is `null`, there are no more messages. Each message has these fields:
+
+| Field | Value |
+| --- | --- |
+| `id`, `chat`, `type` | The Matrix event ID, room ID and event type. |
+| `sender` | The sender's display name at the time of the message. |
+| `time` | Milliseconds since 1970. |
+| `content` | The event's content, as the sender first sent it. |
+| `edits` | The contents of the later versions, the oldest first. |
+| `gone` | `deleted`, `disappeared` or `null`. |
+| `reply_to` | The `sender` and `body` of the message that this message replies to, or `null`. |
+| `related` | The reactions, poll votes and other events about the message, with `sender`, `time`, `type` and `content`. |
+
+## Linking page
+
+At `/`, after a login with the page's password, the page shows the accounts that each bridge has linked. It can link more accounts with a QR code, and unlink them. The page only accepts buttons that are pressed on the page itself.
+
+## Hermes skill
+
+The skill `inbox` in [skill](skill) lets [Hermes](https://github.com/NousResearch/hermes-agent) read the chats through the API. The package `hermes-skill` is a directory with this skill. Add the package to `skills.external_dirs` in Hermes' configuration, or copy the skill to `$HERMES_HOME/skills`. Then give Hermes the environment variables `INBOX_URL` (the inbox's URL, without `/api`) and `INBOX_TOKEN`. The skill shows times in the system's time zone.
+
+## Development
+
+```sh
+nix develop   # cargo, clippy, rustfmt and the libraries
+cargo test
+nix flake check   # also runs a NixOS test with Synapse
+nix fmt
+```
+
+## License
+
+[AGPL-3.0-or-later](LICENSE)

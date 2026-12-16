@@ -2,6 +2,9 @@
 name = "inbox"
 version = "0.1.0"
 edition = "2024"
+description = "Archives the chats that Matrix bridges deliver to a user, and serves them read-only"
+repository = "https://github.com/zebreus/inbox"
+license = "AGPL-3.0-or-later"
 
 [dependencies]
 anyhow = "1"

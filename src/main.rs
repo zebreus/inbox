@@ -1,50 +1,47 @@
-//! My chats, read-only: the Signal and WhatsApp chats that the bridges deliver
-//! to @inbox, archived for Hermes. A web page links and unlinks the bridges.
+//! Archives every chat that Matrix bridges deliver to one Matrix user, and
+//! serves them read-only, for an assistant to read. A page links accounts
+//! through the bridges. The README has the details.
 
+mod api;
 mod archive;
-mod bridges;
-mod chats;
+mod linking;
 mod login;
+mod sync;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     env, fs, io,
-    path::PathBuf,
-    sync::Mutex,
+    path::Path,
+    sync::{Arc, Mutex},
 };
 
 use anyhow::Context;
 use axum::{
-    Router,
-    extract::{Request, State},
-    http::{StatusCode, header},
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
-    routing::{get, post},
+    http::StatusCode,
+    middleware,
+    response::{Html, IntoResponse, Response},
+    routing::post,
 };
-use matrix_sdk::{
-    Client, authentication::matrix::MatrixSession, config::SyncSettings, ruma::OwnedRoomId,
-};
+use matrix_sdk::{Client, authentication::matrix::MatrixSession};
+use reqwest::Url;
 
-/// Matrix ids of the bridges' users start with the bridge's name.
-const BRIDGES: [&str; 2] = ["whatsapp", "signal"];
+use crate::archive::Archive;
 
 struct App {
     client: Client,
-    archive: Mutex<rusqlite::Connection>,
-    /// The chats with events that the archive couldn't store or decrypt yet.
-    behind: Mutex<HashSet<OwnedRoomId>>,
+    /// For the requests that matrix-sdk can't make.
     http: reqwest::Client,
-    /// What lets Hermes read.
+    archive: Archive,
+    /// The bridges' provisioning APIs, by the bridges' names.
+    bridges: BTreeMap<String, Url>,
+    /// The bridges that are linking an account.
+    linking: Mutex<HashMap<String, linking::Linking>>,
+    /// The API's bearer token.
     token: String,
-    /// The bcrypt hash of the page's own password, and its sessions.
-    login_hash: String,
-    sessions: Mutex<HashSet<String>>,
-    /// The QR codes or errors of the bridges that are being linked.
-    linking: Mutex<HashMap<&'static str, bridges::Linking>>,
+    login: login::Login,
 }
 
-type Shared = std::sync::Arc<App>;
+type Shared = Arc<App>;
 
 /// Errors become responses with their message.
 struct Error(StatusCode, String);
@@ -64,13 +61,40 @@ impl IntoResponse for Error {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
-    let var = |name| env::var(name).with_context(|| format!("${name}"));
-    let state = PathBuf::from(var("STATE_DIRECTORY")?);
-    let credentials = PathBuf::from(var("CREDENTIALS_DIRECTORY")?);
+/// A page with a link to the inbox's source, which the AGPL asks for.
+fn page(head: &str, body: &str) -> Html<String> {
+    let source = env!("CARGO_PKG_REPOSITORY");
+    Html(format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">{head}<title>inbox</title></head><body>{body}<p><a href="{source}">Source</a></p></body></html>"#
+    ))
+}
 
+fn var(name: &str) -> anyhow::Result<String> {
+    env::var(name).with_context(|| format!("${name} isn't set"))
+}
+
+/// A systemd credential.
+fn credential(name: &str) -> anyhow::Result<String> {
+    let path = Path::new(&var("CREDENTIALS_DIRECTORY")?).join(name);
+    let value = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(value.trim().to_owned())
+}
+
+/// "name=URL name=URL…"
+fn bridges(list: &str) -> anyhow::Result<BTreeMap<String, Url>> {
+    list.split_whitespace()
+        .map(|bridge| {
+            let (name, url) = bridge
+                .split_once('=')
+                .with_context(|| format!("{bridge} isn't name=URL"))?;
+            Ok((name.to_owned(), url.parse()?))
+        })
+        .collect()
+}
+
+/// A client with the session in the state directory, after logging in if
+/// there is none yet.
+async fn client(state: &Path) -> anyhow::Result<Client> {
     let client = Client::builder()
         .homeserver_url(var("INBOX_HOMESERVER")?)
         .sqlite_store(state.join("store"), None)
@@ -79,100 +103,46 @@ async fn main() -> anyhow::Result<()> {
     let session = state.join("session.json");
     match fs::read(&session) {
         Ok(json) => {
-            client
-                .restore_session(serde_json::from_slice::<MatrixSession>(&json)?)
-                .await?
+            let saved: MatrixSession = serde_json::from_slice(&json)?;
+            client.restore_session(saved).await?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let password = fs::read_to_string(credentials.join("password"))?;
-            client
-                .matrix_auth()
-                .login_username(var("INBOX_USER")?, password.trim())
+            let auth = client.matrix_auth();
+            auth.login_username(var("INBOX_USER")?, &credential("password")?)
                 .initial_device_display_name("inbox")
                 .await?;
-            let session_json = serde_json::to_vec(
-                &client
-                    .matrix_auth()
-                    .session()
-                    .context("no session after login")?,
-            )?;
-            fs::write(&session, session_json)?;
+            let new = auth.session().context("no session after login")?;
+            fs::write(&session, serde_json::to_vec(&new)?)?;
         }
         Err(error) => return Err(error.into()),
     }
+    Ok(client)
+}
 
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
+    let state = var("STATE_DIRECTORY")?;
+    let state = Path::new(&state);
     let app = Shared::new(App {
-        client: client.clone(),
-        archive: Mutex::new(archive::open(&state.join("archive.sqlite"))?),
-        behind: Mutex::default(),
+        client: client(state).await?,
         http: reqwest::Client::new(),
-        token: var("INBOX_TOKEN")?,
-        login_hash: fs::read_to_string(credentials.join("login"))?
-            .trim()
-            .to_owned(),
-        sessions: Mutex::default(),
+        archive: Archive::open(state.join("archive.sqlite"))?,
+        bridges: bridges(&var("INBOX_BRIDGES")?)?,
         linking: Mutex::default(),
+        token: var("INBOX_TOKEN")?,
+        login: login::Login::new(credential("page-password-hash")?),
     });
-    let api = Router::new()
-        .route("/chats", get(chats::list))
-        .route("/chats/{id}/messages", get(chats::messages))
-        .route("/search", get(chats::search))
-        .route("/files/{id}", get(chats::file))
-        .layer(middleware::from_fn_with_state(app.clone(), authorize));
-    let routes = Router::new()
-        .route("/", get(bridges::page))
-        .route("/link/{bridge}", post(bridges::link))
-        .route("/unlink/{bridge}/{login}", post(bridges::unlink))
+    let routes = linking::routes()
         .layer(middleware::from_fn_with_state(app.clone(), login::session))
         .route("/login", post(login::log_in))
-        .layer(middleware::from_fn(same_origin))
-        .nest("/api", api)
+        .layer(middleware::from_fn(login::same_origin))
+        .nest("/api", api::routes(app.clone()))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(var("INBOX_LISTEN")?).await?;
-
-    tokio::spawn(archive::archive_all(app.clone()));
-    let sync = client.sync_with_callback(SyncSettings::default(), |response| {
-        archive::synced(app.clone(), response)
-    });
     tokio::select! {
-        result = sync => result?,
+        result = sync::run(&app) => result?,
         result = axum::serve(listener, routes) => result?,
     }
     Ok(())
-}
-
-/// The API only answers to Hermes' token.
-async fn authorize(State(app): State<Shared>, request: Request, next: Next) -> Response {
-    let token = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or_default();
-    // In constant time.
-    let equal = token.len() == app.token.len()
-        && token
-            .bytes()
-            .zip(app.token.bytes())
-            .fold(0, |difference, (a, b)| difference | (a ^ b))
-            == 0;
-    if equal {
-        next.run(request).await
-    } else {
-        StatusCode::UNAUTHORIZED.into_response()
-    }
-}
-
-/// The page's buttons only work from the page itself, so other sites can't
-/// press them with my browser's session.
-async fn same_origin(request: Request, next: Next) -> Response {
-    let from_page = request
-        .headers()
-        .get("sec-fetch-site")
-        .is_some_and(|site| site == "same-origin");
-    if request.method() == "GET" || from_page {
-        next.run(request).await
-    } else {
-        StatusCode::FORBIDDEN.into_response()
-    }
 }
