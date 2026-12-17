@@ -76,7 +76,7 @@ impl Archiver<'_> {
 
 /// The bridge that a user belongs to: the bridges' users are on the inbox's
 /// homeserver, and their names start with the bridge's.
-fn network<'a>(app: &'a App, user: &UserId) -> Option<&'a str> {
+pub fn network<'a>(app: &'a App, user: &UserId) -> Option<&'a str> {
     let own = app.client.user_id()?;
     (user.server_name() == own.server_name())
         .then(|| {

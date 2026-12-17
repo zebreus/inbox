@@ -64,6 +64,8 @@ const MESSAGE: &str = r#"rowid, json_object(
     'id', id,
     'chat', chat,
     'sender', sender,
+    -- Who it is, for /people.
+    'sender_id', json ->> 'sender',
     'time', time,
     'type', type,
     'content', json -> 'content',
@@ -75,11 +77,13 @@ const MESSAGE: &str = r#"rowid, json_object(
             'disappeared', 'deleted')
         FROM events AS redaction
         WHERE redaction.target = events.id AND redaction.type = 'm.room.redaction'),
-    'reply_to', (SELECT json_object('sender', replied.sender, 'body', replied.json ->> '$.content.body')
+    'reply_to', (SELECT json_object('sender', replied.sender, 'sender_id', replied.json ->> 'sender',
+            'body', replied.json ->> '$.content.body')
         FROM events AS replied
         WHERE replied.id = events.json ->> '$.content."m.relates_to"."m.in_reply_to".event_id'),
     -- Reactions, votes and the like, unless they were taken back.
-    'related', (SELECT json_group_array(json_object('sender', related.sender, 'time', related.time,
+    'related', (SELECT json_group_array(json_object('sender', related.sender,
+            'sender_id', related.json ->> 'sender', 'time', related.time,
             'type', related.type, 'content', related.json -> 'content')
             ORDER BY related.time, related.rowid)
         FROM events AS related
@@ -402,6 +406,7 @@ mod tests {
         let messages = messages(&archive);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["content"]["body"], "helo");
+        assert_eq!(messages[0]["sender_id"], "@alice:example.org");
         let edits = messages[0]["edits"].as_array().unwrap();
         let bodies: Vec<_> = edits.iter().map(|edit| edit["body"].as_str()).collect();
         assert_eq!(bodies, [Some("hello"), Some("hello!")]);
@@ -440,6 +445,7 @@ mod tests {
         let related = messages[0]["related"].as_array().unwrap();
         assert_eq!(related.len(), 1);
         assert_eq!(related[0]["content"]["m.relates_to"]["key"], "👍");
+        assert_eq!(related[0]["sender_id"], "@alice:example.org");
     }
 
     #[test]
@@ -455,7 +461,11 @@ mod tests {
         ]);
         let messages = messages(&archive);
         assert_eq!(messages[0]["reply_to"], Value::Null);
-        let reply_to = json!({"sender": "Alice", "body": "how are you?"});
+        let reply_to = json!({
+            "sender": "Alice",
+            "sender_id": "@alice:example.org",
+            "body": "how are you?",
+        });
         assert_eq!(messages[1]["reply_to"], reply_to);
     }
 

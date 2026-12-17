@@ -37,6 +37,23 @@ The inbox's user must also be a server admin, because MSC2815 shows redacted con
 
 Give the inbox's user the `user` permission on each bridge. The inbox uses the bridges' provisioning APIs, with its Matrix access token, to link and unlink accounts. The provisioning API is at `/_matrix/provision` on the bridge's appservice address. A reverse proxy can make it available at another URL.
 
+### People
+
+`/api/people/{id}` shows what someone shows of themselves on their network now: their name and picture, their phone number and the like, and what they say about themselves. The `id` is the `sender_id` of their messages. The inbox reads it from the profile that the bridge gives their Matrix user. Name and picture are always there. For the rest, set this in the bridges' configuration:
+
+```yaml
+bridge:
+  phone_numbers_in_profile: true
+matrix:
+  ghost_extra_profile_info: true
+```
+
+What people say about themselves is only in the profiles with the bridges of [zebreus/mautrix-signal](https://github.com/zebreus/mautrix-signal) and [zebreus/mautrix-whatsapp](https://github.com/zebreus/mautrix-whatsapp), in the profile fields `us.zebre.about` and `us.zebre.about_emoji`.
+
+Without more configuration, Synapse shows these profiles to everyone who asks, also to other servers and to clients that aren't logged in. Set `require_auth_for_profile_requests: true`, or `limit_profile_requests_to_users_who_share_rooms: true` if others have accounts on the server. To keep the profiles from other servers, block `/_matrix/federation/v1/query/profile` for the bridges' users in the reverse proxy, or set `allow_profile_lookup_over_federation: false`.
+
+### Matrix IDs
+
 The inbox identifies a bridge's users by their Matrix IDs. Each ID must start with the bridge's name, for example `@whatsapp_4915…` or `@whatsappbot` for the bridge `whatsapp`, and must be on the inbox's homeserver. These are the mautrix defaults. The inbox joins only the rooms that these users invite it to.
 
 ## NixOS
@@ -104,6 +121,8 @@ Each request needs the header `Authorization: Bearer $INBOX_TOKEN`.
 | `GET /api/chats/{id}/messages?limit=50&from=…` | The last messages of a chat, the oldest first. |
 | `GET /api/search?q=…&limit=20&from=…` | The messages in all chats that contain all of the words in their text or file name, in any version, the latest first. |
 | `GET /api/files/{id}` | The file of a message, as of its latest edit, decrypted. |
+| `GET /api/people/{id}` | Someone who writes, by their `sender_id`, as they show themselves now: `network`, `name`, `avatar` (whether they have a picture), `identifiers` (like `tel:+49…`), `about` and `about_emoji`. See [People](#people). |
+| `GET /api/people/{id}/avatar` | Their picture. |
 
 Messages and search return `{"messages": […], "from": …}`. To get the next page, send `from` again. When `from` is `null`, there are no more messages. Each message has these fields:
 
@@ -111,12 +130,13 @@ Messages and search return `{"messages": […], "from": …}`. To get the next p
 | --- | --- |
 | `id`, `chat`, `type` | The Matrix event ID, room ID and event type. |
 | `sender` | The sender's display name at the time of the message. |
+| `sender_id` | The sender's Matrix user ID, for `/api/people`. |
 | `time` | Milliseconds since 1970. |
 | `content` | The event's content, as the sender first sent it. |
 | `edits` | The contents of the later versions, the oldest first. |
 | `gone` | `deleted`, `disappeared` or `null`. |
-| `reply_to` | The `sender` and `body` of the message that this message replies to, or `null`. |
-| `related` | The reactions, poll votes and other events about the message, with `sender`, `time`, `type` and `content`. |
+| `reply_to` | The `sender`, `sender_id` and `body` of the message that this message replies to, or `null`. |
+| `related` | The reactions, poll votes and other events about the message, with `sender`, `sender_id`, `time`, `type` and `content`. |
 
 ## Linking page
 

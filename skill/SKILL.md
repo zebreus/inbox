@@ -1,7 +1,7 @@
 ---
 name: inbox
-description: "Read the user's chats from other messengers, like Signal and WhatsApp: the latest chats, a chat's messages, search, files."
-version: 1.1.0
+description: "Read the user's chats from other messengers, like Signal and WhatsApp: the latest chats, a chat's messages, search, files, and the profiles of the people in them."
+version: 1.2.0
 platforms: [linux]
 required_environment_variables:
   - name: INBOX_URL
@@ -27,6 +27,9 @@ INBOX="python ${HERMES_SKILL_DIR}/scripts/inbox.py"
 - `$INBOX read CHAT [--limit N] [--before CURSOR]`: the last messages of a chat, the oldest first. CHAT is a chat ID, or a part of the chat's name. For earlier messages, use the cursor that the output ends with.
 - `$INBOX search WORDS [--next CURSOR]`: the messages that contain all these words in their text or file name in all chats, also before edits, the latest first.
 - `$INBOX file ID PATH`: saves the file of a message to PATH, for example to read a document or a contact card (`.vcf`). ID is the one after `file` in the message.
+- `$INBOX person ID [--picture PATH]`: what someone shows of themselves on their network now: their name, their phone number and the like, and what they say about themselves. `--picture` saves their profile picture to PATH. ID is one of those after `People:` at the end of `read` and `search`.
+
+A message shows the name that its sender had when it came. `person` shows the name that they have now.
 
 Times are in the system's time zone. A message that isn't text shows what it is in brackets first:
 

@@ -87,6 +87,15 @@ def show(message, chat=""):
     print(f"{time(message['time'])} {chat}{message['sender']}: {line}")
 
 
+def people(messages):
+    """The IDs of those who wrote the messages, for `person`."""
+    names = {}
+    for message in messages:
+        names.setdefault(message["sender_id"], message["sender"])
+    if names:
+        print(f"People: {', '.join(f'{name} ({id})' for id, name in names.items())}")
+
+
 def chats(arguments):
     for chat in get("chats")[: arguments.limit]:
         last = time(chat["last"]) if chat["last"] else "never"
@@ -106,6 +115,7 @@ def read(arguments):
     page = get(f"chats/{urllib.parse.quote(chat, safe='')}/messages", limit=arguments.limit, **{"from": arguments.before})
     for message in page["messages"]:
         show(message)
+    people(page["messages"])
     if page["from"]:
         print(f"Earlier messages: --before {page['from']}")
 
@@ -115,6 +125,7 @@ def search(arguments):
     found = get("search", q=" ".join(arguments.words), **{"from": arguments.next})
     for message in found["messages"]:
         show(message, f"[{names.get(message['chat'], message['chat'])}] ")
+    people(found["messages"])
     if found["from"]:
         print(f"More matches: --next {found['from']}")
 
@@ -123,6 +134,27 @@ def file(arguments):
     with open(arguments.path, "wb") as saved:
         saved.write(fetch(f"files/{urllib.parse.quote(arguments.id, safe='')}"))
     print(f"Saved to {arguments.path}")
+
+
+def person(arguments):
+    path = f"people/{urllib.parse.quote(arguments.id, safe='')}"
+    found = get(path)
+    about = " ".join(filter(None, [found["about_emoji"], found["about"]]))
+    for label, value in [
+        ("Name", found["name"]),
+        ("Network", found["network"]),
+        *(("Identifier", identifier) for identifier in found["identifiers"]),
+        ("About", about),
+        ("Picture", "yes" if found["avatar"] else "none"),
+    ]:
+        if value:
+            print(f"{label}: {value}")
+    if arguments.picture:
+        if not found["avatar"]:
+            sys.exit("They have no picture.")
+        with open(arguments.picture, "wb") as saved:
+            saved.write(fetch(f"{path}/avatar"))
+        print(f"Saved the picture to {arguments.picture}")
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -143,5 +175,9 @@ command = commands.add_parser("file", help="saves a message's file")
 command.add_argument("id", help="the file's ID, as the message shows it")
 command.add_argument("path", help="where to save it")
 command.set_defaults(run=file)
+command = commands.add_parser("person", help="what someone shows of themselves now")
+command.add_argument("id", help="their ID, as `People:` shows it")
+command.add_argument("--picture", help="where to save their profile picture")
+command.set_defaults(run=person)
 arguments = parser.parse_args()
 arguments.run(arguments)
