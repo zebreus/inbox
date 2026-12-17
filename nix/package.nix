@@ -1,6 +1,7 @@
 # The inbox, built with crane: its dependencies build in a derivation of their
-# own, which only changes with Cargo.lock. Its tests run with the build;
-# passthru.tests has clippy and rustfmt.
+# own, which only changes with Cargo.lock. Deploys build it on small servers, so
+# it builds nothing else: its tests are in passthru.tests, with clippy and
+# rustfmt.
 {
   lib,
   craneLib,
@@ -14,13 +15,23 @@ let
     nativeBuildInputs = [ pkg-config ];
     buildInputs = [ sqlite ];
   };
-  cargoArtifacts = craneLib.buildDepsOnly args;
+  # Without crane's cargo check of the dependencies, which only clippy uses, and
+  # without building the tests' dependencies.
+  cargoArtifacts = craneLib.buildDepsOnly (
+    args
+    // {
+      buildPhaseCargoCommand = "cargoWithProfile build --locked";
+      doCheck = false;
+    }
+  );
 in
 craneLib.buildPackage (
   args
   // {
     inherit cargoArtifacts;
+    doCheck = false;
     passthru.tests = {
+      test = craneLib.cargoTest (args // { inherit cargoArtifacts; });
       clippy = craneLib.cargoClippy (
         args
         // {
