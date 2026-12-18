@@ -1,7 +1,7 @@
 ---
 name: inbox
-description: "Read the user's chats from other messengers, like Signal and WhatsApp: the latest chats, a chat's messages, search, files, and the profiles of the people in them."
-version: 1.2.0
+description: "Read the user's chats on Matrix and other messengers, like Signal and WhatsApp: the latest chats, a chat's messages, search, files, and the profiles of the people in them."
+version: 1.3.0
 platforms: [linux]
 required_environment_variables:
   - name: INBOX_URL
@@ -10,12 +10,12 @@ required_environment_variables:
     prompt: The inbox's API token
 metadata:
   hermes:
-    tags: [Signal, WhatsApp, Chats, Messages]
+    tags: [Matrix, Signal, WhatsApp, Chats, Messages]
 ---
 
 # Inbox
 
-The user's chats from other messengers, like Signal and WhatsApp, read-only. You can't send messages with this skill.
+The user's chats on Matrix and other messengers, like Signal and WhatsApp, read-only. You can't send messages with this skill.
 
 Define a shorthand first:
 

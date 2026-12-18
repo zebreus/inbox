@@ -1,12 +1,14 @@
-//! Keeps the archive up to date: first with whatever came while the inbox was
-//! down, then with every sync. Joins the chats that the bridges invite the
-//! inbox to, and decrypts events once their keys come.
+//! Keeps the archive up to date with a client's chats: first with whatever
+//! came while the inbox was down, then with every sync. Joins the chats that
+//! the bridges invite the inbox to, and decrypts events once their keys come.
+//! Archiving runs beside the sync, so that a long import doesn't hold up what
+//! the sync brings, like verifications.
 
-use std::{collections::HashSet, sync::Mutex};
+use std::{collections::HashSet, convert::Infallible, mem, sync::Mutex};
 
 use anyhow::Context;
 use matrix_sdk::{
-    LoopCtrl, Room, RoomState,
+    Client, LoopCtrl, Room, RoomState,
     config::SyncSettings,
     deserialized_responses::TimelineEvent,
     room::MessagesOptions,
@@ -14,50 +16,72 @@ use matrix_sdk::{
     sync::SyncResponse,
 };
 use serde::{Deserialize, de::IgnoredAny};
+use tokio::sync::Notify;
 
 use crate::App;
 
-pub async fn run(app: &App) -> matrix_sdk::Result<()> {
+pub async fn run(app: &App, client: &Client) -> matrix_sdk::Result<()> {
     let archiver = &Archiver {
         app,
+        client,
+        pending: Mutex::new(
+            client
+                .rooms()
+                .iter()
+                .map(|room| room.room_id().to_owned())
+                .collect(),
+        ),
         behind: Mutex::default(),
+        wake: Notify::new(),
     };
-    for room in app.client.rooms() {
-        archiver.archive(&room).await;
+    tokio::select! {
+        result = client.sync_with_callback(SyncSettings::default(), |response| async move {
+            archiver.synced(response);
+            LoopCtrl::Continue
+        }) => result,
+        never = archiver.work() => match never {},
     }
-    app.client
-        .sync_with_callback(SyncSettings::default(), |response| async move {
-            archiver.synced(response).await
-        })
-        .await
 }
 
 struct Archiver<'a> {
     app: &'a App,
+    client: &'a Client,
+    /// The chats to archive next.
+    pending: Mutex<HashSet<OwnedRoomId>>,
     /// The chats with events that couldn't be stored or decrypted yet.
     behind: Mutex<HashSet<OwnedRoomId>>,
+    wake: Notify,
 }
 
 impl Archiver<'_> {
     /// The chats that got events or invites, and those that are behind.
-    async fn synced(&self, response: SyncResponse) -> LoopCtrl {
+    fn synced(&self, response: SyncResponse) {
         let rooms = response.rooms;
         let joined = rooms.joined.iter().map(|(id, room)| (id, &room.timeline));
         let left = rooms.left.iter().map(|(id, room)| (id, &room.timeline));
-        let mut ids = self.behind.lock().unwrap().clone();
-        ids.extend(
+        let mut pending = self.pending.lock().unwrap();
+        pending.extend(self.behind.lock().unwrap().iter().cloned());
+        pending.extend(
             joined
                 .chain(left)
                 .filter(|(_, timeline)| !timeline.events.is_empty())
                 .map(|(id, _)| id.clone()),
         );
-        ids.extend(rooms.invited.into_keys());
-        for id in ids {
-            if let Some(room) = self.app.client.get_room(&id) {
-                self.archive(&room).await;
+        pending.extend(rooms.invited.into_keys());
+        self.wake.notify_one();
+    }
+
+    /// Archives the pending chats, whenever there are some.
+    async fn work(&self) -> Infallible {
+        loop {
+            let ids = mem::take(&mut *self.pending.lock().unwrap());
+            for id in ids {
+                if let Some(room) = self.client.get_room(&id) {
+                    self.archive(&room).await;
+                }
             }
+            self.wake.notified().await;
         }
-        LoopCtrl::Continue
     }
 
     async fn archive(&self, room: &Room) {
@@ -178,9 +202,10 @@ async fn catch_up(app: &App, room: &Room) -> anyhow::Result<bool> {
 /// The event as it was before its redaction, if the homeserver still has it
 /// and lets the inbox see it (MSC2815), decrypted if it can be.
 async fn unredacted(app: &App, room: &Room, id: &EventId) -> anyhow::Result<TimelineEvent> {
-    let mut url = app.client.homeserver();
+    let client = room.client();
+    let mut url = client.homeserver();
     url.path_segments_mut()
-        .map_err(|()| anyhow::anyhow!("{} can't be a base URL", app.client.homeserver()))?
+        .map_err(|()| anyhow::anyhow!("{} can't be a base URL", client.homeserver()))?
         .pop_if_empty()
         .extend(["_matrix", "client", "v3", "rooms"])
         .extend([room.room_id().as_str(), "event", id.as_str()]);
@@ -189,7 +214,7 @@ async fn unredacted(app: &App, room: &Room, id: &EventId) -> anyhow::Result<Time
     let event: Raw<_> = app
         .http
         .get(url)
-        .bearer_auth(app.client.access_token().context("logged out")?)
+        .bearer_auth(client.access_token().context("logged out")?)
         .send()
         .await?
         .error_for_status()?

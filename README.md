@@ -1,6 +1,6 @@
 # inbox
 
-The inbox archives every chat that Matrix bridges deliver to one Matrix user, and serves the chats read-only over an HTTP API. It is made for an assistant like [Hermes](https://github.com/NousResearch/hermes-agent), which can then read your Signal or WhatsApp chats without being able to send. A small web page links your accounts through the bridges.
+The inbox archives every chat that Matrix bridges deliver to one Matrix user, and serves the chats read-only over an HTTP API. It is made for an assistant like [Hermes](https://github.com/NousResearch/hermes-agent), which can then read your Signal or WhatsApp chats without being able to send. A small web page links your accounts through the bridges. The page can also connect your own Matrix accounts, whose chats the inbox then archives too.
 
 The bridges are [mautrix](https://docs.mau.fi/bridges/) bridges (bridgev2), like mautrix-whatsapp and mautrix-signal. They put each chat in a Matrix room with the inbox's user. The inbox joins these rooms, stores their events in SQLite, and decrypts them with [matrix-sdk](https://github.com/matrix-org/matrix-rust-sdk).
 
@@ -56,6 +56,14 @@ Without more configuration, Synapse shows these profiles to everyone who asks, a
 
 The inbox identifies a bridge's users by their Matrix IDs. Each ID must start with the bridge's name, for example `@whatsapp_4915…` or `@whatsappbot` for the bridge `whatsapp`, and must be on the inbox's homeserver. These are the mautrix defaults. The inbox joins only the rooms that these users invite it to.
 
+## Matrix accounts
+
+The page connects a Matrix account with its homeserver URL, user ID and password. The inbox logs in as a new session called `inbox`, and does not keep the password. It archives all of the account's rooms with their full history, like the bridges' chats, but it does not join the rooms that the account is invited to.
+
+To read encrypted rooms, verify the session: press **Verify with emoji**, accept the request in another session of the account, for example in Element, and compare the emoji. After the verification, the other session shares the key of the account's key backup, and the inbox gets the keys of older messages from the backup. The other session also shares the account's cross-signing keys, because matrix-sdk asks for all secrets after a verification. Someone with the state directory can thus verify sessions as the account.
+
+**Disconnect** logs the session out and deletes its keys. The archive keeps the chats.
+
 ## NixOS
 
 The flake has an overlay with the packages `inbox` and `inbox-hermes-skill`, and a NixOS module, which uses `pkgs.inbox`:
@@ -106,7 +114,7 @@ Without the module, set these environment variables:
 | `INBOX_LISTEN` | The address and port to listen on, like `[::1]:8080`. |
 | `INBOX_BRIDGES` | The bridges, separated by spaces, as `name=URL` with the URL of the provisioning API, without `/v3`. |
 | `INBOX_TOKEN` | The API's bearer token. |
-| `STATE_DIRECTORY` | The directory for the Matrix session, the encryption keys and the archive. |
+| `STATE_DIRECTORY` | The directory for the Matrix sessions, the encryption keys and the archive. The connected Matrix accounts are in `accounts`. |
 | `CREDENTIALS_DIRECTORY` | The directory with the files `password` (the Matrix user's password) and `page-password-hash` (a bcrypt hash of the linking page's password). |
 
 systemd sets the last two for a service with `StateDirectory=` and `LoadCredential=`. The inbox uses the password only for its first login. After that, it uses the session in the state directory.
@@ -117,7 +125,7 @@ Each request needs the header `Authorization: Bearer $INBOX_TOKEN`.
 
 | Request | Response |
 | --- | --- |
-| `GET /api/chats` | The chats, the chat with the latest message first: `id`, `name`, `network` (the bridge) and `last` (the time of the last message). |
+| `GET /api/chats` | The chats, the chat with the latest message first: `id`, `name`, `network` (the bridge, or `null` for a Matrix room) and `last` (the time of the last message). |
 | `GET /api/chats/{id}/messages?limit=50&from=…` | The last messages of a chat, the oldest first. |
 | `GET /api/search?q=…&limit=20&from=…` | The messages in all chats that contain all of the words in their text or file name, in any version, the latest first. |
 | `GET /api/files/{id}` | The file of a message, as of its latest edit, decrypted. |
@@ -140,7 +148,7 @@ Messages and search return `{"messages": […], "from": …}`. To get the next p
 
 ## Linking page
 
-At `/`, after a login with the page's password, the page shows the accounts that each bridge has linked. It can link more accounts with a QR code, and unlink them. The page only accepts buttons that are pressed on the page itself.
+At `/`, after a login with the page's password, the page shows the accounts that each bridge has linked. It can link more accounts with a QR code, and unlink them. It also connects, verifies and disconnects [Matrix accounts](#matrix-accounts). The page only accepts buttons that are pressed on the page itself.
 
 ## Hermes skill
 

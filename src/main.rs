@@ -1,7 +1,11 @@
 //! Archives every chat that Matrix bridges deliver to one Matrix user, and
-//! serves them read-only, for an assistant to read. A page links accounts
-//! through the bridges. The README has the details.
+//! those of the Matrix accounts connected to it, and serves them read-only,
+//! for an assistant to read. A page links accounts through the bridges and
+//! connects Matrix accounts. The README has the details.
 
+#![recursion_limit = "256"]
+
+mod accounts;
 mod api;
 mod archive;
 mod linking;
@@ -11,7 +15,7 @@ mod sync;
 use std::{
     collections::{BTreeMap, HashMap},
     env, fs, io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -22,13 +26,20 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::post,
 };
-use matrix_sdk::{Client, authentication::matrix::MatrixSession};
+use matrix_sdk::{
+    Client,
+    authentication::matrix::MatrixSession,
+    encryption::{BackupDownloadStrategy, EncryptionSettings},
+    ruma::OwnedUserId,
+};
 use reqwest::Url;
 
 use crate::archive::Archive;
 
 struct App {
+    /// The inbox's own Matrix user, which the bridges deliver to.
     client: Client,
+    state: PathBuf,
     /// For the requests that matrix-sdk can't make.
     http: reqwest::Client,
     archive: Archive,
@@ -39,6 +50,7 @@ struct App {
     /// The API's bearer token.
     token: String,
     login: login::Login,
+    accounts: Mutex<BTreeMap<OwnedUserId, accounts::Account>>,
 }
 
 type Shared = Arc<App>;
@@ -69,6 +81,13 @@ fn page(head: &str, body: &str) -> Html<String> {
     ))
 }
 
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 fn var(name: &str) -> anyhow::Result<String> {
     env::var(name).with_context(|| format!("${name} isn't set"))
 }
@@ -92,14 +111,24 @@ fn bridges(list: &str) -> anyhow::Result<BTreeMap<String, Url>> {
         .collect()
 }
 
+/// A client with its store in a directory, which fetches the keys that it
+/// lacks from the key backup, once it has the backup's key.
+async fn build(homeserver: &str, dir: &Path) -> anyhow::Result<Client> {
+    Ok(Client::builder()
+        .homeserver_url(homeserver)
+        .sqlite_store(dir.join("store"), None)
+        .with_encryption_settings(EncryptionSettings {
+            backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+            ..Default::default()
+        })
+        .build()
+        .await?)
+}
+
 /// A client with the session in the state directory, after logging in if
 /// there is none yet.
 async fn client(state: &Path) -> anyhow::Result<Client> {
-    let client = Client::builder()
-        .homeserver_url(var("INBOX_HOMESERVER")?)
-        .sqlite_store(state.join("store"), None)
-        .build()
-        .await?;
+    let client = build(&var("INBOX_HOMESERVER")?, state).await?;
     let session = state.join("session.json");
     match fs::read(&session) {
         Ok(json) => {
@@ -122,18 +151,21 @@ async fn client(state: &Path) -> anyhow::Result<Client> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
-    let state = var("STATE_DIRECTORY")?;
-    let state = Path::new(&state);
+    let state = PathBuf::from(var("STATE_DIRECTORY")?);
     let app = Shared::new(App {
-        client: client(state).await?,
+        client: client(&state).await?,
         http: reqwest::Client::new(),
         archive: Archive::open(state.join("archive.sqlite"))?,
         bridges: bridges(&var("INBOX_BRIDGES")?)?,
         linking: Mutex::default(),
         token: var("INBOX_TOKEN")?,
         login: login::Login::new(credential("page-password-hash")?),
+        accounts: Mutex::default(),
+        state,
     });
+    accounts::restore(&app).await?;
     let routes = linking::routes()
+        .merge(accounts::routes())
         .layer(middleware::from_fn_with_state(app.clone(), login::session))
         .route("/login", post(login::log_in))
         .layer(middleware::from_fn(login::same_origin))
@@ -141,7 +173,7 @@ async fn main() -> anyhow::Result<()> {
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(var("INBOX_LISTEN")?).await?;
     tokio::select! {
-        result = sync::run(&app) => result?,
+        result = sync::run(&app, &app.client) => result?,
         result = axum::serve(listener, routes) => result?,
     }
     Ok(())

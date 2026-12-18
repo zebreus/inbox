@@ -1493,6 +1493,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bcrypt",
+ "futures-util",
  "matrix-sdk",
  "qrcode",
  "rand 0.10.5",

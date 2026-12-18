@@ -15,7 +15,7 @@ use qrcode::{QrCode, render::svg};
 use reqwest::Method;
 use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::{App, Error, Shared};
+use crate::{App, Error, Shared, escape};
 
 /// A bridge that is linking an account.
 pub enum Linking {
@@ -158,13 +158,6 @@ async fn unlink(
     Ok(Redirect::to("/"))
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 /// Each bridge's logins, or its QR code while it is linking.
 async fn page(State(app): State<Shared>) -> Result<Html<String>, Error> {
     let mut body = String::new();
@@ -214,8 +207,10 @@ async fn page(State(app): State<Shared>) -> Result<Html<String>, Error> {
             }
         }
     }
-    // While a QR code is up, the page shows the next one.
-    let refresh = if waiting {
+    let (accounts, verifying) = crate::accounts::section(&app).await?;
+    body.push_str(&accounts);
+    // While a QR code or a verification is up, the page shows what comes next.
+    let refresh = if waiting || verifying {
         r#"<meta http-equiv="refresh" content="2">"#
     } else {
         ""
