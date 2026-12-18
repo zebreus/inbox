@@ -199,7 +199,8 @@ impl Archive {
                 "SELECT id, name || iif(deleted, ' (deleted)', ''), network,
                     (SELECT time FROM events WHERE chat = chats.id AND {MESSAGES}
                     ORDER BY time DESC LIMIT 1) AS last
-                FROM chats ORDER BY last DESC"
+                FROM chats WHERE EXISTS (SELECT 1 FROM events WHERE chat = chats.id)
+                ORDER BY last DESC"
             ))?
             .query_map([], |row| {
                 Ok(Chat {
@@ -534,6 +535,7 @@ mod tests {
     #[test]
     fn deleted_chats_keep_their_names() {
         let archive = archive(&[text("a", 1, "older")]);
+        archive.save_chat("!empty", "Empty", None, true).unwrap();
         archive.save_chat("!newer", "Newer", None, false).unwrap();
         archive
             .store("!newer", [("Bob", &*text("b", 2, "newer").to_string())])

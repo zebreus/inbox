@@ -163,7 +163,16 @@ async fn catch_up(app: &App, room: &Room) -> anyhow::Result<bool> {
         let mut options = MessagesOptions::backward();
         options.limit = uint!(100);
         options.from = from;
-        let page = room.messages(options).await?;
+        let page = match room.messages(options).await {
+            // The homeserver deleted the chat, or forgot it for the inbox, also
+            // when a purge kept the inbox from hearing that it left. The
+            // archive keeps what it has.
+            Err(error) if refused(&error) => {
+                app.archive.save_chat(chat, &name, network, true)?;
+                break;
+            }
+            page => page?,
+        };
         let more = !page.chunk.is_empty();
         for event in page.chunk {
             let parsed: Event = event.raw().deserialize_as_unchecked()?;
@@ -197,6 +206,12 @@ async fn catch_up(app: &App, room: &Room) -> anyhow::Result<bool> {
         events.map(|(sender, json)| (sender.as_str(), json.as_str())),
     )?;
     decrypt_stored(app, room).await
+}
+
+fn refused(error: &matrix_sdk::Error) -> bool {
+    error
+        .as_client_api_error()
+        .is_some_and(|error| matches!(error.status_code.as_u16(), 403 | 404))
 }
 
 /// The event as it was before its redaction, if the homeserver still has it
