@@ -107,20 +107,29 @@ struct FileInfo {
     mimetype: Option<String>,
 }
 
-/// A message's file, as of its latest edit, decrypted.
+/// A message's file, as of its latest edit, decrypted, from the inbox's own
+/// files or else the homeserver.
 async fn file(State(app): State<Shared>, Path(id): Path<String>) -> Result<Response, Error> {
     let no_file = || Error(StatusCode::NOT_FOUND, format!("no file in {id}"));
     let content = app.archive.content(&id)?.ok_or_else(no_file)?;
     let file: File = serde_json::from_str(&content).map_err(|_| no_file())?;
-    let request = MediaRequestParameters {
-        source: file.source,
-        format: MediaFormat::File,
+    let own = match &file.source {
+        MediaSource::Plain(url) => app.files.read(url.as_str()).await?,
+        MediaSource::Encrypted(_) => None,
     };
-    let bytes = app
-        .client
-        .media()
-        .get_media_content(&request, false)
-        .await?;
+    let bytes = match own {
+        Some(bytes) => bytes,
+        None => {
+            let request = MediaRequestParameters {
+                source: file.source,
+                format: MediaFormat::File,
+            };
+            app.client
+                .media()
+                .get_media_content(&request, false)
+                .await?
+        }
+    };
     let mimetype = file
         .info
         .and_then(|info| info.mimetype)

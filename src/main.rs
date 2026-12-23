@@ -8,9 +8,11 @@
 mod accounts;
 mod api;
 mod archive;
+mod files;
 mod linking;
 mod login;
 mod sync;
+mod whatsapp;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -34,7 +36,7 @@ use matrix_sdk::{
 };
 use reqwest::Url;
 
-use crate::archive::Archive;
+use crate::{archive::Archive, files::Files};
 
 struct App {
     /// The inbox's own Matrix user, which the bridges deliver to.
@@ -43,6 +45,8 @@ struct App {
     /// For the requests that matrix-sdk can't make.
     http: reqwest::Client,
     archive: Archive,
+    /// The files that the inbox keeps itself.
+    files: Files,
     /// The bridges' provisioning APIs, by the bridges' names.
     bridges: BTreeMap<String, Url>,
     /// The bridges that are linking an account.
@@ -152,10 +156,18 @@ async fn client(state: &Path) -> anyhow::Result<Client> {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
     let state = PathBuf::from(var("STATE_DIRECTORY")?);
+    let archive = Archive::open(state.join("archive.sqlite"))?;
+    let files = Files::open(state.join("files"))?;
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let [command, args @ ..] = args.as_slice() {
+        anyhow::ensure!(command == "import-whatsapp", "no command {command}");
+        return whatsapp::run(&archive, &files, args);
+    }
     let app = Shared::new(App {
         client: client(&state).await?,
         http: reqwest::Client::new(),
-        archive: Archive::open(state.join("archive.sqlite"))?,
+        archive,
+        files,
         bridges: bridges(&var("INBOX_BRIDGES")?)?,
         linking: Mutex::default(),
         token: var("INBOX_TOKEN")?,

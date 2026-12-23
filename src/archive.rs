@@ -4,6 +4,7 @@
 //! which the queries apply to the messages that they belong to.
 
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{Mutex, MutexGuard, PoisonError},
 };
@@ -141,6 +142,52 @@ impl Archive {
             params![id, name, network, left],
         )?;
         Ok(())
+    }
+
+    /// An event's chat, its sender's name and its JSON.
+    pub fn event(&self, id: &str) -> Result<Option<(String, String, String)>> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT chat, sender, json FROM events WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// The chat, the sender's MXID and the sender's name of each event, the
+    /// oldest first.
+    pub fn names(&self) -> Result<Vec<(String, String, String)>> {
+        Ok(self
+            .db()
+            .prepare("SELECT chat, json ->> 'sender', sender FROM events ORDER BY time, rowid")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// The reactions, by the events that they react to and their senders.
+    pub fn reactions(&self) -> Result<HashMap<(String, String), String>> {
+        Ok(self
+            .db()
+            .prepare(
+                "SELECT target, json ->> 'sender', json FROM events
+                WHERE type = 'm.reaction' AND target IS NOT NULL",
+            )?
+            .query_map([], |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// The edits of an event, the oldest first.
+    pub fn edits(&self, event: &str) -> Result<Vec<String>> {
+        Ok(self
+            .db()
+            .prepare(
+                "SELECT json FROM events WHERE target = ?1 AND relation = 'm.replace'
+                ORDER BY time, rowid",
+            )?
+            .query_map([event], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
     }
 
     pub fn contains(&self, event: &str) -> Result<bool> {

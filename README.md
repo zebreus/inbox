@@ -15,7 +15,23 @@ The archive only adds events. It never deletes or changes a stored event, except
 - **Encrypted events**: the inbox decrypts events when their keys arrive, also if the keys arrive later than the events.
 - **Downtime**: when the inbox starts, it gets everything that the chats received while it was stopped.
 
-The inbox can only keep what the bridges send to Matrix. For example, mautrix-whatsapp sends only the start of a live location, and the history that the bridges backfill can be incomplete.
+The inbox can only keep what the bridges send to Matrix. For example, mautrix-whatsapp sends only the start of a live location, and the history that the bridges backfill can be incomplete. For WhatsApp, a backup of the phone can add the rest: see [WhatsApp backups](#whatsapp-backups).
+
+## WhatsApp backups
+
+WhatsApp gives mautrix-whatsapp only a part of the history that the phone has. `inbox import-whatsapp` adds the rest from a backup of the phone. It needs the backup's `msgstore.db` and `wa.db`, decrypted, and the `WhatsApp` folder that contains `Media`. It also needs the bridge's database, which tells it which messages Matrix has already, the rooms of the chats, and the names of the people.
+
+```sh
+systemctl stop inbox
+STATE_DIRECTORY=/var/lib/inbox inbox import-whatsapp msgstore.db wa.db WhatsApp mautrix-whatsapp.db
+systemctl start inbox
+```
+
+The import adds the messages, reactions and poll votes that the archive doesn't have. It writes them as the events that mautrix-whatsapp would send, with event IDs of its own. Chats that the bridge doesn't have get rooms of their own in the archive. The inbox keeps the files of these messages in `files` in its state directory. Their messages point to them with `inbox://` URLs, and `/api/files` serves them.
+
+For bridged messages whose file the bridge didn't get, the import adds the file from the backup as an edit, as the bridge does when the phone sends the file again. For imported messages whose file the backup doesn't have, it adds the edit that says that the phone no longer has the file. When the import runs again, it adds nothing twice.
+
+With `--compare` before the paths, the import doesn't change the archive. It converts the messages that the bridge delivered, and shows how they differ from the archived events.
 
 ## Homeserver
 
