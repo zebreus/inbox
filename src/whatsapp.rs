@@ -905,6 +905,12 @@ fn plural(count: i64, unit: &str) -> String {
     }
 }
 
+/// Whether a name is only a phone number.
+fn is_number(name: &str) -> bool {
+    name.strip_prefix('+')
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// A duration as bridgev2's DisappearingMessageNotice has it.
 fn duration(seconds: i64) -> String {
     let mut left = seconds;
@@ -1028,7 +1034,9 @@ impl<'a> Import<'a> {
     }
 
     /// The name of a WhatsApp user as the bridge shows it (its
-    /// displayname_template), if the bridge or the backup knows one.
+    /// displayname_template), if the bridge or the backup knows one. The
+    /// bridge names those that it knows no name of by their numbers, which
+    /// the backup's names go before.
     fn name(&self, mxid: &str, row: i64) -> Result<Option<String>> {
         let forms = self.forms(row)?;
         let ghost = self
@@ -1036,7 +1044,7 @@ impl<'a> Import<'a> {
             .ghost_id(mxid)
             .and_then(|id| self.bridge.ghosts.get(id));
         Ok(ghost
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.is_empty() && !is_number(name))
             .or_else(|| {
                 forms
                     .iter()
@@ -1101,7 +1109,8 @@ impl<'a> Import<'a> {
     /// A system message as the bridge's history stubs have it, if they have
     /// it: the MXID and name of who it says changed something, or else of the
     /// user themselves, and its text. The phone keeps system messages as the
-    /// user's own, and where WhatsApp has the one who did something.
+    /// user's own, and where WhatsApp has the one who did something. Where it
+    /// has no one, the text names an unknown user.
     fn system(&self, message: &Message) -> Result<Option<((String, String), String)>> {
         let Some(system) = &message.system else {
             return Ok(None);
@@ -1119,7 +1128,7 @@ impl<'a> Import<'a> {
             10 => system.old_number,
             _ => message.sender,
         };
-        let name = match actor {
+        let mut name = match actor {
             Some(row) => self.history_name(row)?,
             None => {
                 let ghost = self
@@ -1137,6 +1146,15 @@ impl<'a> Import<'a> {
             (_, []) => name.clone(),
             (_, participants) => names(participants)?,
         };
+        // Without one, the user did it, unless the message isn't theirs, or it
+        // adds, removes or promotes only the user.
+        let mut about_user = matches!(system.action, 4 | 12 | 14 | 15);
+        for row in &system.participants {
+            about_user &= self.is_own(*row)?;
+        }
+        if actor.is_none() && (!message.from_me || about_user) {
+            name = "Unknown user".into();
+        }
         let text = message.text.clone().unwrap_or_default();
         let body = match system.action {
             1 => format!("{name} changed the group name to \"{text}\""),
@@ -1822,17 +1840,23 @@ impl<'a> Import<'a> {
         self.learn()?;
         let mut names = HashMap::new();
         for (chat, sender, name) in self.archive.names()? {
+            if is_number(&name) {
+                continue;
+            }
             names.insert(sender.clone(), name.clone());
             names.insert(format!("{chat} {sender}"), name);
         }
         let mut rooms: BTreeMap<String, (i64, Vec<(String, String)>)> = BTreeMap::new();
         let mut counts: BTreeMap<String, [usize; 3]> = BTreeMap::new();
         let mut add = |chat, event: &Event, json: Value| {
+            let room = format!("{} {}", event.room, event.sender);
             let name = names
-                .get(&format!("{} {}", event.room, event.sender))
+                .get(&room)
                 .or_else(|| names.get(&event.sender))
                 .unwrap_or(&event.name)
                 .clone();
+            // For the edits of the sender's events, which know no name.
+            names.insert(room, name.clone());
             let (_, events) = rooms
                 .entry(event.room.clone())
                 .or_insert((chat, Vec::new()));
